@@ -143,6 +143,10 @@ static std::vector<std::string> g_protected;
 static int g_listen_fd = -1;
 static Main_Window * g_mw = NULL;
 
+// Set when a file-system request got stuck in libhxcfe (see run_fs)
+static volatile bool g_fs_wedged = false;
+static int g_fs_timeout_ms = 20000;
+
 // What this API opened last (so status can report the full path and loader)
 static pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static void * g_opened_fp = NULL;
@@ -1019,7 +1023,7 @@ static Reply h_open(const Params & p)
 				guicontext->loadedfloppy = fp;
 				guicontext->loadstatus = ret;
 				hxc_getfilenamebase((char*)path.c_str(), guicontext->bufferfilename, SYS_PATH_TYPE);
-				if(old) hxcfe_imgUnload(ldr, old);
+				if(old && !g_fs_wedged) hxcfe_imgUnload(ldr, old);   // a stuck FS reader may still use it
 				c0 = guicontext->render_count;
 				guicontext->updatefloppyinfos++;
 				guicontext->updatefloppyfs++;
@@ -1507,12 +1511,16 @@ static std::string norm_fs(const std::string & p)
 	return out.empty() ? "/" : out;
 }
 
-// Reads one directory. Returns false if it cannot be opened.
-static bool fs_readdir_one(HXCFE_FSMNG * fs, const std::string & dir, std::vector<FsEntry> & here)
+// Reads one directory. Returns false if it cannot be opened. A name seen
+// twice means the reader has gone round a looping cluster chain: stop there
+// and set *repeated.
+static bool fs_readdir_one(HXCFE_FSMNG * fs, const std::string & dir, std::vector<FsEntry> & here, bool * repeated = NULL)
 {
 	int32_t dh = hxcfe_openDir(fs, (char*)dir.c_str());
 	if(dh <= 0) return false;
 	HXCFE_FSENTRY de;
+	std::map<std::string, int> seen;
+	if(repeated) *repeated = false;
 	while(here.size() < FS_MAX_ENTRIES)
 	{
 		memset(&de, 0, sizeof(de));
@@ -1520,6 +1528,7 @@ static bool fs_readdir_one(HXCFE_FSMNG * fs, const std::string & dir, std::vecto
 		de.entryname[sizeof(de.entryname) - 1] = 0;
 		std::string name = de.entryname;
 		if(name == "." || name == "..") continue;
+		if(seen[name]++) { if(repeated) *repeated = true; break; }
 		FsEntry e;
 		e.name = name;
 		e.unsafe = unsafe_fs_name(name);
@@ -1550,7 +1559,9 @@ static bool fs_walk(HXCFE_FSMNG * fs, const std::string & dir, bool recursive, s
                     std::vector<FsNote> & notes, std::vector<std::string> & ancestors, int depth)
 {
 	std::vector<FsEntry> here;
-	if(!fs_readdir_one(fs, dir, here)) return false;
+	bool repeated = false;
+	if(!fs_readdir_one(fs, dir, here, &repeated)) return false;
+	if(repeated) notes.push_back(FsNote{dir, "entries repeat (a looping cluster chain?); listing cut short"});
 	if(here.size() >= FS_MAX_ENTRIES) notes.push_back(FsNote{dir, "too many entries; listing cut short"});
 
 	std::string sig = fs_signature(here);
@@ -1594,6 +1605,7 @@ static Reply fs_mount(HXCFE_FSMNG ** out_fs, std::string * fsname)
 	if(!fs) return err(500, "cannot create a file system manager");
 	if(hxcfe_mountImage(fs, fp) != HXCFE_NOERROR)
 	{
+		hxcfe_umountImage(fs);   // frees the FDC the last mount attempt left (about 2.6 MB)
 		hxcfe_deinitFsManager(fs);
 		return err(422, "no file system found on this image");
 	}
@@ -1619,7 +1631,121 @@ static std::string fs_entry_json(const FsEntry & e)
 	return o.str();
 }
 
+///////////////////////////////////////////////////////////////////////////////
+// File-system requests run on a worker thread with a time limit: a looping or
+// corrupt chain can make libhxcfe's reader spin forever (upstream W31), and
+// that call can't be interrupted. If it times out, file-system requests are
+// refused until the app is restarted, and the image it was reading is kept
+// in memory rather than freed under it.
+///////////////////////////////////////////////////////////////////////////////
+
+struct FsJob
+{
+	std::function<Reply()> fn;
+	Reply r;
+	bool done;
+	int refs;
+	pthread_mutex_t m;
+	pthread_cond_t c;
+};
+
+static void fsjob_release(FsJob * j)
+{
+	pthread_mutex_lock(&j->m);
+	int left = --j->refs;
+	pthread_mutex_unlock(&j->m);
+	if(!left)
+	{
+		pthread_mutex_destroy(&j->m);
+		pthread_cond_destroy(&j->c);
+		delete j;
+	}
+}
+
+static void * fs_worker(void * p)
+{
+	FsJob * j = (FsJob *)p;
+	Reply r = j->fn();
+	pthread_mutex_lock(&j->m);
+	j->r = r;
+	j->done = true;
+	pthread_cond_signal(&j->c);
+	pthread_mutex_unlock(&j->m);
+	fsjob_release(j);
+	return NULL;
+}
+
+static Reply run_fs(std::function<Reply()> fn)
+{
+	if(g_fs_wedged)
+		return err(503, "file-system reading is off: an earlier request got stuck in this image's file system; restart the app (hxc_quit)");
+
+	// The GUI's disk browser uses the same global file-system state on the
+	// main thread, but only while its window is open.
+	bool browser = false;
+	on_main([&]{ browser = g_mw && g_mw->fs_window && g_mw->fs_window->window->shown(); });
+	if(browser) return err(409, "HxC's disk browser window is open and shares the file-system state; close it first");
+
+	FsJob * j = new FsJob();
+	j->fn = fn;
+	j->done = false;
+	j->refs = 2;
+	pthread_mutex_init(&j->m, NULL);
+	pthread_cond_init(&j->c, NULL);
+
+	pthread_t th;
+	if(pthread_create(&th, NULL, fs_worker, j) != 0)
+	{
+		j->refs = 1;
+		fsjob_release(j);
+		return err(500, "cannot start a file-system worker");
+	}
+	pthread_detach(th);
+
+	struct timeval now;
+	gettimeofday(&now, NULL);
+	long long ns = (long long)now.tv_usec * 1000 + (long long)(g_fs_timeout_ms % 1000) * 1000000;
+	struct timespec deadline;
+	deadline.tv_sec = now.tv_sec + g_fs_timeout_ms / 1000 + ns / 1000000000;
+	deadline.tv_nsec = ns % 1000000000;
+
+	pthread_mutex_lock(&j->m);
+	int rc = 0;
+	while(!j->done && rc != ETIMEDOUT)
+		rc = pthread_cond_timedwait(&j->c, &j->m, &deadline);
+	bool done = j->done;
+	Reply r = j->r;
+	pthread_mutex_unlock(&j->m);
+	fsjob_release(j);
+
+	if(!done)
+	{
+		g_fs_wedged = true;
+		clog("file-system request timed out after %d ms; file-system requests are now refused", g_fs_timeout_ms);
+		char tmp[200];
+		snprintf(tmp, sizeof(tmp), "the image's file system did not answer within %d s (a looping or corrupt chain?); "
+		         "file-system requests are off until the app is restarted", g_fs_timeout_ms / 1000);
+		return err(504, tmp);
+	}
+	return r;
+}
+
+static Reply h_fs_list_impl(const Params & p);
+static Reply h_fs_extract_impl(const Params & p);
+
 static Reply h_fs_list(const Params & p)
+{
+	Params copy = p;
+	return run_fs([copy]{ return h_fs_list_impl(copy); });
+}
+
+static Reply h_fs_extract(const Params & p)
+{
+	Params copy = p;
+	return run_fs([copy]{ return h_fs_extract_impl(copy); });
+}
+
+static Reply h_fs_list_impl(const Params & p)
 {
 	std::string dir = norm_fs(has(p, "path") ? p.find("path")->second : "/");
 	bool recursive = get_bool(p, "recursive", false);
@@ -1684,7 +1810,7 @@ static bool extract_file(HXCFE_FSMNG * fs, const FsEntry & e, const std::string 
 	return true;
 }
 
-static Reply h_fs_extract(const Params & p)
+static Reply h_fs_extract_impl(const Params & p)
 {
 	if(!has(p, "path") || p.find("path")->second.empty()) return err(400, "missing path");
 	std::string src = norm_fs(p.find("path")->second);
@@ -2081,6 +2207,8 @@ int control_server_start(void * main_window)
 	g_mw = (Main_Window *)main_window;
 	g_token = token;
 	if(getenv("HXC_CONTROL_READYFILE")) g_readyfile = getenv("HXC_CONTROL_READYFILE");
+	if(getenv("HXC_CONTROL_FS_TIMEOUT_MS") && atoi(getenv("HXC_CONTROL_FS_TIMEOUT_MS")) > 0)
+		g_fs_timeout_ms = atoi(getenv("HXC_CONTROL_FS_TIMEOUT_MS"));
 
 	if(getenv("HXC_CONTROL_PROTECT"))
 	{

@@ -57,7 +57,7 @@ class Api:
         self.base = base
         self.token = token
 
-    def call(self, method, route, token=..., **params):
+    def call(self, method, route, token=..., timeout=CALL_TIMEOUT, **params):
         query = urllib.parse.urlencode(
             {k: (str(v).lower() if isinstance(v, bool) else v) for k, v in params.items() if v is not None}
         )
@@ -67,7 +67,7 @@ class Api:
         if tok is not None:
             req.add_header("X-HxC-Token", tok)
         try:
-            with urllib.request.urlopen(req, timeout=CALL_TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.status, json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
             body = e.read()
@@ -130,6 +130,7 @@ def launch_app(workdir, protected_dir, token):
         HXC_CONTROL_TOKEN=token,
         HXC_CONTROL_READYFILE=str(ready),
         HXC_CONTROL_PROTECT=str(protected_dir),
+        HXC_CONTROL_FS_TIMEOUT_MS="5000",  # file-system reads give up after 5 s in tests
     )
     log = open(workdir / "app.log", "ab")
     proc = subprocess.Popen([str(APP_BIN)], env=env, stdout=log, stderr=subprocess.STDOUT)

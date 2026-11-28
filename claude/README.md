@@ -41,6 +41,7 @@ control server starts only when these are set in its environment:
 | `HXC_CONTROL_TOKEN` | Shared secret, at least 16 characters; every request sends it as `X-HxC-Token` |
 | `HXC_CONTROL_READYFILE` | Optional: the app writes `{"host","port","pid","api"}` here once listening |
 | `HXC_CONTROL_PROTECT` | Optional: `:`-separated folders the app will never write into |
+| `HXC_CONTROL_FS_TIMEOUT_MS` | Optional: time limit for a file-system request, default 20000 |
 
 The MCP server sets all of these itself; you don't normally start the app by hand.
 The app logs each request with a timestamp and its duration to stderr (the MCP
@@ -117,7 +118,16 @@ Names and structures inside an image are untrusted. The file-system routes:
 - never descend into a folder whose contents repeat a parent's (a directory loop), one with
   an unsafe name, or deeper than 16 levels, and stop at 20000 entries;
 - extract a folder file by file: an unreadable file is skipped and reported, and is never
-  left half-written.
+  left half-written; a file that reads short of its directory size is an error;
+- stop reading a directory when an entry name repeats (the reader has gone round a looping
+  cluster chain) and say so in `notes`;
+- run on a worker thread with a time limit (`HXC_CONTROL_FS_TIMEOUT_MS`, default 20 s):
+  libhxcfe's reader can spin forever on some corrupt chains (W31) and that call can't be
+  interrupted, so a stuck request gets a 504, further file-system requests get a 503 until
+  the app is restarted, and the image it was reading is kept in memory instead of freed;
+- refuse (409) while HxC's own disk browser window is open, since it shares the same global
+  file-system state;
+- clean up after a failed mount (each one used to leak about 2.6 MB).
 
 `/summary` always counts in the "Dummy disk" layout, so the answer doesn't depend on the
 disk type the viewer shows (a physical type the image doesn't fit counts nothing).
@@ -139,7 +149,11 @@ missing", 5 "No module named hxc_mcp.__main__"), then the code was written to ma
 pass. The same for the later hardening (`test_api_fs_hardening.py`, from the W12/W26
 reviews): crafted FAT12 images with a long name `../ESC.TXT`, a file whose size runs
 past its clusters, and a folder that contains itself, plus a summary taken with the
-viewer on a disk type the image doesn't fit; 6 red, then 6 green. The tests drive the
+viewer on a disk type the image doesn't fit; 6 red, then 6 green. Then five more from the
+FAT review: a folder whose cluster chain loops back on itself (red: 20000 repeated
+entries), one that loops with no live entries (red: the request hung), 300 failed mounts
+(red: 793 MB leaked), plus a short single-file read and a blank name, which the previous
+fix already handled. The tests drive the
 real built app (windows appear on screen while they run).
 
 ```bash
@@ -161,5 +175,12 @@ The `.hfe` is made from that copy with the CLI.
 | `track` read-back | 3 ms |
 | `summary` (whole-disk decode) | 0.85 s |
 | Screenshot | 20-40 ms |
-| API test suite | 67 s, 57 s of it three `.scp` opens |
+| API test suite | 67 s, 57 s of it three `.scp` opens (up to 7 min when the Mac is busy) |
+| Idle GUI with an image shown | ~30% of a core: upstream redraws the analyzer at 10 Hz |
+
+The `.scp` decode is single-threaded CPU work and swings with load: 18 s on a quiet Mac,
+27-90 s during busy test runs, mostly in a long-running app. A clean repro (open an image,
+show the track view, list files, then open the `.scp`) took 20 s, so it wasn't pinned to
+this code. One suspect for later: upstream's log callback takes the global FLTK lock for
+each of the loader's ~1000 log lines.
 | MCP test suite | 25 s |

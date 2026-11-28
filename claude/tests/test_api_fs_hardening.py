@@ -24,8 +24,8 @@ def own_app(workdir, protected_dir):
     yield api
     if proc.poll() is None:
         try:
-            api.post("/quit")
-            proc.wait(10)
+            api.call("POST", "/quit", timeout=5)
+            proc.wait(5)
         except Exception:
             proc.kill()
 
@@ -74,6 +74,22 @@ class Fat12:
         for pos, ch in zip(slots, chars):
             struct.pack_into("<H", self.data, lfn + pos, ch)
 
+    def fat_offsets(self):
+        reserved, nfats = struct.unpack_from("<HB", self.data, 0x0E)[0], self.data[0x10]
+        spf = struct.unpack_from("<H", self.data, 0x16)[0]
+        return [(reserved + i * spf) * self.bps for i in range(nfats)]
+
+    def set_fat(self, cluster, value):
+        """Set a FAT12 entry in every FAT copy."""
+        for base in self.fat_offsets():
+            off = base + cluster * 3 // 2
+            word = struct.unpack_from("<H", self.data, off)[0]
+            if cluster & 1:
+                word = (word & 0x000F) | (value << 4)
+            else:
+                word = (word & 0xF000) | value
+            struct.pack_into("<H", self.data, off, word)
+
     def save(self):
         self.path.write_bytes(self.data)
 
@@ -117,6 +133,76 @@ def loop_img(workdir):
     fat.data[slot:slot + 32] = entry
     fat.save()
     return img
+
+
+def subdir_cluster(fat):
+    off = fat.find(fat.root, fat.root_entries, b"SUBDIR     ")
+    return struct.unpack_from("<H", fat.data, off + 26)[0]
+
+
+@pytest.fixture(scope="module")
+def chainloop_img(workdir):
+    """SUBDIR's cluster chain points back at itself, and the rest of its
+    cluster is deleted entries, so a reader runs off the end of the cluster
+    and round again: the same entries forever."""
+    img = workdir / "chainloop.img"
+    shutil.copyfile(IMG_SRC, img)
+    fat = Fat12(img)
+    c = subdir_cluster(fat)
+    base = fat.cluster_offset(c)
+    for off, name in fat.entries(base, fat.spc * fat.bps // 32):
+        if name[0] == 0x00:
+            fat.data[off] = 0xE5
+    fat.set_fat(c, c)
+    fat.save()
+    return img
+
+
+@pytest.fixture(scope="module")
+def hang_img(workdir):
+    """As chainloop, but every entry in SUBDIR's cluster is deleted, so a reader
+    loops round the cluster without ever returning an entry."""
+    img = workdir / "hang.img"
+    shutil.copyfile(IMG_SRC, img)
+    fat = Fat12(img)
+    c = subdir_cluster(fat)
+    base = fat.cluster_offset(c)
+    for off, name in fat.entries(base, fat.spc * fat.bps // 32):
+        fat.data[off] = 0xE5
+    fat.set_fat(c, c)
+    fat.save()
+    return img
+
+
+@pytest.fixture(scope="module")
+def blank_name_img(workdir):
+    """SMALL.TXT's short name is all spaces and its long name empty."""
+    img = workdir / "blankname.img"
+    shutil.copyfile(IMG_SRC, img)
+    fat = Fat12(img)
+    base = fat.cluster_offset(subdir_cluster(fat))
+    off = fat.find(base, fat.spc * fat.bps // 32, b"SMALL   TXT")
+    if fat.data[off - 32 + 11] == 0x0F:
+        fat.set_long_name(off, "")
+    fat.data[off:off + 11] = b" " * 11
+    fat.save()
+    return img
+
+
+@pytest.fixture(scope="module")
+def no_fs_img(workdir):
+    """An Amiga .adf of zeros: no FAT boot sector (Amiga MFM sectors) and no DOS
+    boot block, so neither file system mounts. (A zero-filled PC .img does mount
+    as FAT12: upstream doesn't validate the BPB, W34.)"""
+    img = workdir / "nofs.adf"
+    img.write_bytes(bytes(901120))
+    return img
+
+
+def rss_kb(pid):
+    import subprocess
+
+    return int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout.strip())
 
 
 def files_under(root):
@@ -182,3 +268,60 @@ def test_summary_does_not_depend_on_the_viewer_disk_type(own_app):
     s = own_app.ok("GET", "/summary")
     sides = {x["side"]: (x["sectors"], x["bad"]) for x in s["sides"]}
     assert sides == {0: (30, 2), 1: (30, 0)}
+
+
+def test_single_file_short_read_is_an_error(own_app, short_img, workdir):
+    own_app.ok("POST", "/open", path=str(short_img))
+    dest = workdir / "short-single" / "RANDOM.BIN"
+    status, body = own_app.post("/fs/extract", path="/RANDOM.BIN", dest=str(dest))
+    assert status != 200 and body["ok"] is False
+    assert not dest.exists()
+
+
+def test_listing_stops_on_a_looping_chain(own_app, chainloop_img):
+    own_app.ok("POST", "/open", path=str(chainloop_img))
+    r = own_app.ok("GET", "/fs/list", path="/SUBDIR")
+    names = [e["name"] for e in r["entries"]]
+    assert sorted(names) == ["NESTED.DAT", "SMALL.TXT"], names[:10]
+    assert r["truncated"] is True
+    assert any("repeat" in n["reason"] for n in r["notes"]), r["notes"]
+
+
+def test_hanging_directory_read_times_out(own_app, hang_img):
+    own_app.ok("POST", "/open", path=str(hang_img))
+    import time
+
+    t = time.time()
+    status, body = own_app.call("GET", "/fs/list", path="/SUBDIR", timeout=40)
+    assert status == 504 and body["ok"] is False, (status, body)
+    assert time.time() - t < 30
+    # the app still answers, and refuses further file-system work until restarted
+    assert own_app.ok("GET", "/status")["loaded"]["path"] == str(hang_img)
+    status, body = own_app.get("/fs/list", path="/")
+    assert status == 503 and "restart" in body["error"]
+
+
+def test_blank_name_is_listed_and_flagged(own_app, blank_name_img):
+    own_app.ok("POST", "/open", path=str(blank_name_img))
+    entries = own_app.ok("GET", "/fs/list", path="/SUBDIR")["entries"]
+    names = [e["name"] for e in entries]
+    assert "NESTED.DAT" in names
+    blank = [e for e in entries if e["name"].strip(" .") == ""]
+    assert blank, names
+    assert blank[0]["unsafe_name"] is True
+
+
+def test_failed_mounts_do_not_leak(own_app, no_fs_img):
+    own_app.ok("POST", "/open", path=str(no_fs_img))
+    for _ in range(20):
+        status, _ = own_app.get("/fs/list", path="/")
+        assert status == 422
+    # Two windows of 300 calls: a leak per call grows both (it was ~2.6 MB a call,
+    # 780 MB a window); a one-off allocation elsewhere in the GUI grows only one.
+    growth = []
+    for _ in range(2):
+        before = rss_kb(own_app.proc.pid)
+        for _ in range(300):
+            own_app.get("/fs/list", path="/")
+        growth.append(rss_kb(own_app.proc.pid) - before)
+    assert min(growth) < 3000, f"RSS grew {growth} KB over two windows of 300 failed mounts"
