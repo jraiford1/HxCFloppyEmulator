@@ -130,6 +130,13 @@ GUI = main_gui.o msg_txt.o gui_strings.o about_gui.o batch_converter_window.o fl
 	filesystem_generator_window.o cb_edittool_window.o edittool_window.o floppy_streamer_window.o cb_floppy_streamer_window.o fl_dnd_box.o
 
 MICROINTRO = microintro.o lzw.o pack.o rle.o hxcmod.o
+
+# Local control API (jraiford1 fork): POSIX sockets, macOS and Linux only
+ifneq (,$(filter Darwin Linux,$(TARGET)))
+  GUI += control_server.o
+  CFLAGS += -DHXC_CONTROL_API
+  LDFLAGS += -lz
+endif
 FLTKLIB = $(BASEDIR)/thirdpartylibs/fltk/fltk-1.x.x/lib/libfltk.a $(BASEDIR)/thirdpartylibs/fltk/fltk-1.x.x/lib/libfltk_images.a
 
 all:
@@ -323,6 +330,9 @@ parameters.o : $(BASEDIR)/gui/parameters.cxx
 	$(CPP) -o $@ -c $< $(CFLAGS)
 
 main_gui.o : $(BASEDIR)/gui/main_gui.cxx
+	$(CPP) -o $@ -c $< $(CFLAGS)
+
+control_server.o : $(BASEDIR)/gui/control_server.cxx
 	$(CPP) -o $@ -c $< $(CFLAGS)
 
 msg_txt.o : $(BASEDIR)/gui/msg_txt.cxx

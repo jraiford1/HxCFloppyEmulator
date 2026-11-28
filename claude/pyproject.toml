@@ -1,0 +1,22 @@
+[project]
+name = "hxc-claude-control"
+version = "0.1.0"
+description = "MCP server and tests for driving the HxC Floppy Emulator GUI through its local control API"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.20",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pillow>=11",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

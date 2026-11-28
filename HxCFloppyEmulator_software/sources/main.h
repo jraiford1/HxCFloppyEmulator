@@ -61,4 +61,7 @@ typedef struct s_gui_context_
 
 	char pauline_ip_address[DEFAULT_TEXT_BUFFER_SIZE];
 
+	// Incremented by the track analyzer render thread after each render (control API)
+	volatile unsigned int render_count;
+
 }s_gui_context;

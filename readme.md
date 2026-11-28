@@ -1,3 +1,16 @@
+## This fork: driving the GUI from Claude
+
+This is `jraiford1/HxCFloppyEmulator`, a fork of
+[jfdelnero/HxCFloppyEmulator](https://github.com/jfdelnero/HxCFloppyEmulator). Branch
+`claude/control-api` adds a local, read-only control API to the GUI and an MCP server so
+Claude can drive the running app (open flux reads and images, step through tracks, read
+back sector status, take screenshots, copy files out). It cannot write to any disk or
+drive. How to build, run, register and use it: [claude/README.md](claude/README.md).
+
+Everything below is upstream's readme, unchanged.
+
+---
+
 # HxC Floppy Emulator toolkit
 
 *The [HxC Floppy Emulators hardwares and firmwares](https://hxc2001.com/) companion.*

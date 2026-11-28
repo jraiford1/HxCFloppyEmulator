@@ -517,6 +517,7 @@ int InfosThreadProc(void* floppycontext,void* context)
 				}
 			}
 
+			guicontext->render_count++;
 			guicontext->updating = 0;
 		}
 

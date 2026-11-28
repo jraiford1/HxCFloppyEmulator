@@ -112,6 +112,9 @@ extern "C"
 
 #include "cb_floppy_dump_window.h"
 #include "cb_floppy_infos_window.h"
+#ifdef HXC_CONTROL_API
+#include "control_server.h"
+#endif
 #include "cb_floppy_streamer_window.h"
 
 #include "msg_txt.h"
@@ -1661,6 +1664,10 @@ Main_Window::Main_Window(int argc, char **argv)
 	#ifdef GUI_DEBUG
 	print_dbg((char*)"Main_Window : All done !");
 	#endif
+
+#ifdef HXC_CONTROL_API
+	control_server_start((void*)this);
+#endif
 
 	if(argc > 1)
 	{
