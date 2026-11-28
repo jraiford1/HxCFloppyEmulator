@@ -70,8 +70,8 @@ calls, and a restarted MCP server re-attaches to it through
 | `hxc_summary()` | Per-side sector and bad-sector counts, as the disk view counts them |
 | `hxc_histogram(track, side, bin_ns)` | Flux pulse-length histogram and its peaks (flux images only) |
 | `hxc_screenshot(path, what)` | PNG of the analyzer window (`window`) or just its graphic (`view`), returned as an image; default path `hxc/claude/out/` |
-| `hxc_fs_list(path, recursive)` | Lists the FAT12 / AmigaDOS file system on the image |
-| `hxc_fs_extract(path, dest)` | Copies a file or folder out to a new host path |
+| `hxc_fs_list(path, recursive)` | Lists the FAT12 / AmigaDOS file system on the image. Each entry has `unsafe_name`; `truncated` and `notes` say what a recursive listing did not descend into |
+| `hxc_fs_extract(path, dest)` | Copies a file or folder out to a new host path. A folder extracts what it can: `skipped` lists each entry left out and why, `complete` is false if any was |
 | `hxc_quit()` | Closes the app |
 
 Environment overrides for the MCP server: `HXC_APP` (app binary), `HXC_MCP_STATE`,
@@ -101,12 +101,26 @@ HTTP/1.1 on 127.0.0.1, one request at a time, parameters in the query string, JS
 | `GET /summary` | |
 | `GET /histogram?track=&side=&bin_ns=` | 409 if the track has no flux |
 | `POST /screenshot?path=&what=window\|view` | 409 if the file exists, 403 if protected |
-| `GET /fs/list?path=&recursive=` | |
-| `POST /fs/extract?path=&dest=` | 409 if dest exists, 403 if protected |
+| `GET /fs/list?path=&recursive=` | entries carry `unsafe_name`; `truncated` + `notes` for loops, unsafe or too-deep folders |
+| `POST /fs/extract?path=&dest=` | 409 if dest exists, 403 if protected; for a folder, per-entry `skipped` and `complete` |
 | `POST /quit` | |
 
 Requests without the right token get 401; unknown routes 404; a known route with the
 wrong method 405. The server only accepts loopback connections.
+
+Names and structures inside an image are untrusted. The file-system routes:
+
+- flag a name as unsafe if it is empty, `.` or `..`, or contains `/`, `\`, NUL or a control
+  character, and never use it as a host path component;
+- check that every extracted path, once resolved, is inside `dest` and outside the
+  protected folders;
+- never descend into a folder whose contents repeat a parent's (a directory loop), one with
+  an unsafe name, or deeper than 16 levels, and stop at 20000 entries;
+- extract a folder file by file: an unreadable file is skipped and reported, and is never
+  left half-written.
+
+`/summary` always counts in the "Dummy disk" layout, so the answer doesn't depend on the
+disk type the viewer shows (a physical type the image doesn't fit counts nothing).
 
 Two things in upstream code the server works around:
 
@@ -122,7 +136,11 @@ Two things in upstream code the server works around:
 Test-driven: the suites in `claude/tests/` were written first and run red against
 the unmodified app (81 tests: 75 "control server did not start", 1 "control_server.cxx
 missing", 5 "No module named hxc_mcp.__main__"), then the code was written to make them
-pass. They drive the real built app (windows appear on screen while they run).
+pass. The same for the later hardening (`test_api_fs_hardening.py`, from the W12/W26
+reviews): crafted FAT12 images with a long name `../ESC.TXT`, a file whose size runs
+past its clusters, and a folder that contains itself, plus a summary taken with the
+viewer on a disk type the image doesn't fit; 6 red, then 6 green. The tests drive the
+real built app (windows appear on screen while they run).
 
 ```bash
 cd hxc/claude && uv run pytest

@@ -134,7 +134,11 @@ def hxc_screenshot(path: str | None = None, what: Literal["window", "view"] = "w
 
 @mcp.tool()
 def hxc_fs_list(path: str = "/", recursive: bool = False) -> dict:
-    """List a directory of the file system on the loaded image (FAT12 or AmigaDOS)."""
+    """List a directory of the file system on the loaded image (FAT12 or AmigaDOS).
+
+    Names come from the image: entries with unsafe_name=true (/, \\, .., control characters)
+    are never used as host paths. With recursive, truncated/notes say which folders were not
+    descended (directory loops, unsafe names, more than 16 levels)."""
     return _call("GET", "/fs/list", path=path, recursive=recursive)
 
 
@@ -143,7 +147,9 @@ def hxc_fs_extract(path: str, dest: str) -> dict:
     """Copy a file or a whole directory out of the loaded image to a new host path.
 
     dest must be absolute, must not exist, and must not be inside a protected folder
-    (software/images, the archive). The image itself is never changed."""
+    (software/images, the archive). The image itself is never changed. For a folder, what can
+    be read is extracted; skipped lists every entry left out and why (unreadable, unsafe name,
+    loop), and complete is false if anything was skipped."""
     return _call("POST", "/fs/extract", path=path, dest=dest)
 
 

@@ -1293,14 +1293,13 @@ static Reply h_summary(const Params &)
 	if(r.status) return r;
 
 	bool flags[NB_ANALYZERS];
-	int mode = 3;
-	on_main([&]{
-		analyzer_flags_main(flags);
-		if(viewer() && viewer()->view_mode->value() > 2) mode = viewer()->view_mode->value();
-	});
+	on_main([&]{ analyzer_flags_main(flags); });
 
 	// A private renderer: the same disk drawing the analyzer does, whose
 	// sector list is what the disk view's per-side counts are made from.
+	// Always "Dummy disk" (3): a physical disk type the image doesn't fit
+	// (e.g. 8" for an 80-track image) draws nothing and would count 0.
+	const int mode = 3;
 	HXCFE_TD * td = hxcfe_td_init(guicontext->hxcfe, 1000, 500);
 	if(!td) return err(500, "cannot create a renderer");
 	for(int a = 0; a < NB_ANALYZERS; a++)
@@ -1472,7 +1471,27 @@ static Reply h_screenshot(const Params & p)
 // which file system mounted.
 struct fsmng_head { void * hxcfe; int32_t fs_selected; };
 
-struct FsEntry { std::string path, name; bool is_dir; long size; };
+struct FsEntry { std::string path, name; bool is_dir; long size; bool unsafe; };
+
+// A directory that was listed but not descended into, and why.
+struct FsNote { std::string path, reason; };
+
+#define FS_MAX_DEPTH   16
+#define FS_MAX_ENTRIES 20000
+
+// On-disk names come from the image and can be anything. A name is unsafe
+// as a host path component if it is empty, "." or "..", or contains a path
+// separator, a NUL or a control character.
+static bool unsafe_fs_name(const std::string & n)
+{
+	if(n.empty() || n == "." || n == "..") return true;
+	for(size_t i = 0; i < n.size(); i++)
+	{
+		unsigned char c = (unsigned char)n[i];
+		if(c == '/' || c == '\\' || c < 0x20 || c == 0x7F) return true;
+	}
+	return false;
+}
 
 static std::string join_fs(const std::string & dir, const std::string & name)
 {
@@ -1488,34 +1507,82 @@ static std::string norm_fs(const std::string & p)
 	return out.empty() ? "/" : out;
 }
 
-// Returns false if the directory cannot be opened.
-static bool fs_readdir(HXCFE_FSMNG * fs, const std::string & dir, bool recursive, std::vector<FsEntry> & out)
+// Reads one directory. Returns false if it cannot be opened.
+static bool fs_readdir_one(HXCFE_FSMNG * fs, const std::string & dir, std::vector<FsEntry> & here)
 {
 	int32_t dh = hxcfe_openDir(fs, (char*)dir.c_str());
 	if(dh <= 0) return false;
 	HXCFE_FSENTRY de;
-	std::vector<FsEntry> here;
-	while(true)
+	while(here.size() < FS_MAX_ENTRIES)
 	{
 		memset(&de, 0, sizeof(de));
 		if(hxcfe_readDir(fs, dh, &de) <= 0) break;
+		de.entryname[sizeof(de.entryname) - 1] = 0;
 		std::string name = de.entryname;
-		if(name.empty() || name == "." || name == "..") continue;
+		if(name == "." || name == "..") continue;
 		FsEntry e;
 		e.name = name;
+		e.unsafe = unsafe_fs_name(name);
 		e.path = join_fs(dir, name);
 		e.is_dir = de.isdir != 0;
 		e.size = e.is_dir ? 0 : de.size;
 		here.push_back(e);
 	}
 	hxcfe_closeDir(fs, dh);
+	return true;
+}
+
+// A directory's contents as a string, to spot a directory that is its own
+// ancestor (a loop in a damaged or hostile image: same entries again).
+static std::string fs_signature(const std::vector<FsEntry> & v)
+{
+	std::string sig;
+	for(size_t i = 0; i < v.size(); i++)
+		sig += v[i].name + "|" + (v[i].is_dir ? "d" : jint(v[i].size)) + "\n";
+	return sig;
+}
+
+// Lists dir; with recursive, descends into subdirectories, but never into
+// one whose name is unsafe, which repeats an ancestor, or deeper than
+// FS_MAX_DEPTH. Those are listed but noted in notes. Returns false if dir
+// itself cannot be opened.
+static bool fs_walk(HXCFE_FSMNG * fs, const std::string & dir, bool recursive, std::vector<FsEntry> & out,
+                    std::vector<FsNote> & notes, std::vector<std::string> & ancestors, int depth)
+{
+	std::vector<FsEntry> here;
+	if(!fs_readdir_one(fs, dir, here)) return false;
+	if(here.size() >= FS_MAX_ENTRIES) notes.push_back(FsNote{dir, "too many entries; listing cut short"});
+
+	std::string sig = fs_signature(here);
+	ancestors.push_back(sig);
 	for(size_t i = 0; i < here.size(); i++)
 	{
+		if(out.size() >= FS_MAX_ENTRIES) { notes.push_back(FsNote{dir, "too many entries; listing cut short"}); break; }
 		out.push_back(here[i]);
-		if(recursive && here[i].is_dir)
-			fs_readdir(fs, here[i].path, true, out);
+		if(!recursive || !here[i].is_dir) continue;
+		if(here[i].unsafe) { notes.push_back(FsNote{here[i].path, "unsafe name; not descended"}); continue; }
+		if(depth + 1 >= FS_MAX_DEPTH) { notes.push_back(FsNote{here[i].path, "too deep; not descended"}); continue; }
+
+		std::vector<FsEntry> sub;
+		if(!fs_readdir_one(fs, here[i].path, sub)) { notes.push_back(FsNote{here[i].path, "cannot open directory"}); continue; }
+		std::string subsig = fs_signature(sub);
+		bool loop = false;
+		for(size_t a = 0; a < ancestors.size(); a++) if(ancestors[a] == subsig) loop = true;
+		if(loop) { notes.push_back(FsNote{here[i].path, "directory loop (same contents as a parent); not descended"}); continue; }
+		fs_walk(fs, here[i].path, true, out, notes, ancestors, depth + 1);
 	}
+	ancestors.pop_back();
 	return true;
+}
+
+static bool fs_readdir(HXCFE_FSMNG * fs, const std::string & dir, bool recursive, std::vector<FsEntry> & out,
+                       std::vector<FsNote> * notes_out = NULL)
+{
+	std::vector<FsNote> notes;
+	std::vector<std::string> ancestors;
+	bool okdir = fs_walk(fs, dir, recursive, out, notes, ancestors, 0);
+	if(notes_out) *notes_out = notes;
+	return okdir;
 }
 
 static Reply fs_mount(HXCFE_FSMNG ** out_fs, std::string * fsname)
@@ -1548,7 +1615,7 @@ static void fs_unmount(HXCFE_FSMNG * fs)
 static std::string fs_entry_json(const FsEntry & e)
 {
 	JObj o;
-	o.s("path", e.path).s("name", e.name).b("is_dir", e.is_dir).i("size", e.size);
+	o.s("path", e.path).s("name", e.name).b("is_dir", e.is_dir).i("size", e.size).b("unsafe_name", e.unsafe);
 	return o.str();
 }
 
@@ -1562,16 +1629,19 @@ static Reply h_fs_list(const Params & p)
 	if(r.status) return r;
 
 	std::vector<FsEntry> list;
-	bool okdir = fs_readdir(fs, dir, recursive, list);
+	std::vector<FsNote> notes;
+	bool okdir = fs_readdir(fs, dir, recursive, list, &notes);
 	long total = hxcfe_getTotalFsSpace(fs);
 	long freeb = hxcfe_getFreeFsSpace(fs);
 	fs_unmount(fs);
 	if(!okdir) return err(404, "no such directory in the image: " + dir);
 
-	JArr entries;
+	JArr entries, jnotes;
 	for(size_t i = 0; i < list.size(); i++) entries.raw(fs_entry_json(list[i]));
+	for(size_t i = 0; i < notes.size(); i++) { JObj n; n.s("path", notes[i].path).s("reason", notes[i].reason); jnotes.raw(n.str()); }
 	JObj o;
-	o.s("fs", fsname).s("path", dir).i("total_bytes", total).i("free_bytes", freeb).raw("entries", entries.str());
+	o.s("fs", fsname).s("path", dir).i("total_bytes", total).i("free_bytes", freeb).raw("entries", entries.str())
+	 .b("truncated", !notes.empty()).raw("notes", jnotes.str());
 	return ok(o);
 }
 
@@ -1630,36 +1700,81 @@ static Reply h_fs_extract(const Params & p)
 	FsEntry top;
 	if(!fs_stat(fs, src, top)) { fs_unmount(fs); return err(404, "no such file or directory in the image: " + src); }
 
-	std::vector<std::pair<FsEntry, std::string> > jobs;
-	if(top.is_dir)
-	{
-		std::vector<FsEntry> list;
-		fs_readdir(fs, top.path, true, list);
-		if(!mkdirs(dest)) { fs_unmount(fs); return err(500, "cannot create " + dest); }
-		for(size_t i = 0; i < list.size(); i++)
-		{
-			std::string rel = list[i].path.substr(top.path == "/" ? 0 : top.path.size());
-			std::string d = dest + rel;
-			if(list[i].is_dir) mkdirs(d);
-			else jobs.push_back(std::make_pair(list[i], d));
-		}
-	}
-	else
-		jobs.push_back(std::make_pair(top, dest));
-
-	JArr files;
+	JArr files, skipped;
+	bool complete = true;
 	std::string error;
-	for(size_t i = 0; i < jobs.size(); i++)
+
+	if(!top.is_dir)
 	{
-		if(!extract_file(fs, jobs[i].first, jobs[i].second, error)) { fs_unmount(fs); return err(500, error); }
+		// One file, asked for by name: a failure is the request's error.
+		bool good = extract_file(fs, top, dest, error);
+		fs_unmount(fs);
+		if(!good) return err(500, error);
 		JObj f;
-		f.s("path", jobs[i].first.path).s("dest", jobs[i].second).i("size", jobs[i].first.size);
+		f.s("path", top.path).s("dest", dest).i("size", top.size);
 		files.raw(f.str());
 	}
-	fs_unmount(fs);
+	else
+	{
+		// A folder: extract what can be extracted, and report the rest per
+		// entry. Every target must stay inside dest, whatever the image's
+		// names say.
+		std::vector<FsEntry> list;
+		std::vector<FsNote> notes;
+		fs_readdir(fs, top.path, true, list, &notes);
+		if(!mkdirs(dest)) { fs_unmount(fs); return err(500, "cannot create " + dest); }
+		std::string root = canonical(dest);
+
+		for(size_t i = 0; i < notes.size(); i++)
+		{
+			JObj sk; sk.s("path", notes[i].path).s("reason", notes[i].reason); skipped.raw(sk.str());
+			complete = false;
+		}
+
+		for(size_t i = 0; i < list.size(); i++)
+		{
+			const FsEntry & e = list[i];
+			std::string rel = e.path.substr(top.path == "/" ? 0 : top.path.size());
+			std::string reason;
+
+			// any unsafe component on the way down makes the entry unsafe
+			std::string comp;
+			bool bad_component = e.unsafe;
+			for(size_t k = 1; k <= rel.size() && !bad_component; k++)
+			{
+				if(k == rel.size() || rel[k] == '/') { if(unsafe_fs_name(comp)) bad_component = true; comp.clear(); }
+				else comp += rel[k];
+			}
+
+			std::string d = dest + rel;
+			std::string cd = canonical(d);
+			if(bad_component) reason = "unsafe name in the image; not extracted";
+			else if(cd.size() <= root.size() || cd.compare(0, root.size(), root) != 0 || cd[root.size()] != '/')
+				reason = "would land outside dest; not extracted";
+			else if(is_protected(cd)) reason = "inside a protected folder; not extracted";
+			else if(e.is_dir)
+			{
+				if(!mkdirs(cd)) reason = "cannot create folder " + cd;
+			}
+			else if(!extract_file(fs, e, cd, error)) reason = error;
+			else
+			{
+				JObj f;
+				f.s("path", e.path).s("dest", cd).i("size", e.size);
+				files.raw(f.str());
+			}
+
+			if(!reason.empty())
+			{
+				JObj sk; sk.s("path", e.path).s("reason", reason); skipped.raw(sk.str());
+				complete = false;
+			}
+		}
+		fs_unmount(fs);
+	}
 
 	JObj o;
-	o.raw("files", files.str());
+	o.raw("files", files.str()).raw("skipped", skipped.str()).b("complete", complete);
 	return ok(o);
 }
 
